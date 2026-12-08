@@ -2,8 +2,8 @@
 
 A recipe: it serves [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) on a single 32 GB RTX 5090 from Qwen's
 own FP8 checkpoint and vLLM's own Qwen4 image, with nothing patched. The image and all 54 checkpoint files are pinned
-by hash and checked before every start. The server runs as your user in a container with no capabilities, listens on
-loopback, and has a smoke test that fails when something is wrong.
+by hash and checked before every start. The server runs as your user in a container with no capabilities, a read-only
+image and no route out to any network, and has a smoke test that fails when something is wrong.
 
 Measured on the 5090: 262 tok/s for one request, 651 tok/s across four, ~17,900 tok/s prefill, and room for about
 488,000 tokens of KV cache.
@@ -16,7 +16,7 @@ Measured on the 5090: 262 tok/s for one request, 651 tok/s across four, ~17,900 
 | Engine | `vllm/vllm-openai:qwen4` (pushed 2026-12-04), pinned by index digest `sha256:63a160da…`; it reports vLLM `0.1.dev26393+gf247de72b`, torch 2.14.0+cu132 |
 | GPU | one RTX 5090 (32 GB, SM120), 23 GiB of weights, the rest KV cache |
 | Host | ~36 GiB of RAM for the container (the n-gram table lives in host memory), 60 GB of disk for the weights, ~10 GB download for the image |
-| API | OpenAI-compatible, `http://127.0.0.1:8000/v1`, model id `qwen4-35b-a3b` |
+| API | OpenAI-compatible, `http://172.31.91.2:8000/v1` (the container's own address, reachable from this machine only), model id `qwen4-35b-a3b` |
 
 No vLLM release serves this model yet (the newest is v0.34.0), so the recipe uses the image vLLM's own
 [Qwen4-35B-A3B recipe](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B) names. Its build commit `f247de72` is not in the
@@ -70,7 +70,9 @@ Every setting is in [`recipe.env`](recipe.env) with what it does. The ones you a
 | `KV_DTYPE` | `nvfp4` | the KV cache format the model was trained for; `fp8` or `auto` (bf16) hold fewer tokens |
 | `DRAFT_K` | `3` | tokens the MTP drafter proposes a step; `0` turns drafting off |
 | `VISION` | `on` | `off` serves text only and does not load the vision tower |
-| `BIND`, `API_KEY_FILE` | `127.0.0.1`, none | any other address needs a key file |
+| `EGRESS` | `off` | `off`: a Docker network with no route out, the server at `NET_IP:8000`. `on`: Docker's default bridge and a port published on `BIND:PORT` |
+| `NET_NAME`, `NET_SUBNET`, `NET_IP` | `qwen4-35b-a3b-net`, `172.31.91.0/24`, `172.31.91.2` | the network `start.sh` makes for `EGRESS=off`, and the server's address in it |
+| `BIND`, `API_KEY_FILE` | `127.0.0.1`, none | used with `EGRESS=on`; any other address needs a key file |
 
 ### The server flags, one by one
 
@@ -113,13 +115,21 @@ Each line names the code that does it. A setting is called a setting.
   (`docker inspect` on the running container: `user=1000:1000 capdrop=[ALL] secopt=[no-new-privileges]`,
   not privileged).
 - **It does not share the host's memory segments.** A private 8 GiB `/dev/shm`, not `--ipc=host`.
-- **It can write to one folder.** The weights are mounted read-only; the only writable mount is the kernel cache
-  under `CACHE_DIR`, one folder per image.
-- **Nothing off the machine can reach it by default.** The port is published on `BIND=127.0.0.1` only. Another
-  address makes `start.sh` refuse unless `API_KEY_FILE` names a file of mode 600 or 400 with a key of 16+ characters.
+- **It can write to one folder.** The image is read-only (`--read-only`) and so are the weights; the only
+  writable mount is the kernel cache under `CACHE_DIR`, one folder per image. `/tmp` is a 2 GiB memory disk that
+  is gone when the container stops. `--pids-limit 4096` caps how many processes it can start.
+- **It has no route out, and nothing off the machine can reach it.** With `EGRESS=off` (the default) the
+  container sits on a Docker network made with `--internal`: no gateway, no published port. Tested from inside
+  the running container: a connection to a public address, to the LAN router and to this machine's other
+  addresses all fail. This machine reaches the server at `http://NET_IP:8000`.
+  One thing stays open: the container can reach services this machine listens on at **every** address (for
+  example an SSH server on `0.0.0.0`), through the network's own gateway address. Closing that takes a host
+  firewall rule, which needs root and is not part of this recipe.
+- **Sharing it needs a key.** `EGRESS=on` publishes the port on `BIND=127.0.0.1`. Another address makes `start.sh`
+  refuse unless `API_KEY_FILE` names a file of mode 600 or 400 with a key of 16+ characters.
   Tested: with a key, a request without it gets HTTP 401 and `check.sh`'s key check passes.
 - **It is told not to phone out.** `HF_HUB_OFFLINE`, `TRANSFORMERS_OFFLINE`, `VLLM_NO_USAGE_STATS`, `DO_NOT_TRACK`.
-  These are settings the software honours, not a wall: the container is still on Docker's network.
+  These are settings the software honours; the wall is the network above. With `EGRESS=on` they are all there is.
 - **The settings are data.** `common.sh` reads `.env` and `recipe.env` as text and never runs them, refuses unknown
   or repeated keys, prints every value taken from your environment, and checks the shape of each value that reaches
   the docker command.

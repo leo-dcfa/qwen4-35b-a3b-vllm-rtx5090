@@ -21,6 +21,15 @@ elif [[ $BIND != 127.0.0.1 ]]; then
   die "BIND=$BIND reaches other machines: set API_KEY_FILE, or BIND=127.0.0.1"
 fi
 
+# Where it sits on the network. EGRESS=off: a Docker network with no route out, at a fixed address, no published
+# port. EGRESS=on: Docker's default bridge (which can reach the internet) and a port published on BIND.
+if [[ $EGRESS == off ]]; then
+  [[ $BIND == 127.0.0.1 ]] || die "BIND=$BIND needs EGRESS=on (Docker cannot publish a port from a network with no route out)"
+  net_args=(--network "$NET_NAME" --ip "$NET_IP")
+else
+  net_args=(-p "$BIND:$PORT:8000")
+fi
+
 if [[ -z ${DRY_RUN:-} ]]; then   # checks skipped by a dry run
   # 2. The image: pull it by digest if it is missing, then prove its layers are the pinned build's.
   if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
@@ -66,8 +75,9 @@ cmd=(docker run -d --pull never --name "$NAME" --label "$LABEL" --restart "$REST
   --log-driver local
   --gpus "device=$GPU"
   --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges
+  --read-only --tmpfs /tmp:exec,size=2g --pids-limit 4096
   --shm-size "$SHM_SIZE"
-  -p "$BIND:$PORT:8000"
+  "${net_args[@]}"
   -v "$MODEL_DIR:/model:ro"
   -v "$jit:/cache"
   -e HOME=/cache/home -e USER=vllm
@@ -85,6 +95,16 @@ cmd=(docker run -d --pull never --name "$NAME" --label "$LABEL" --restart "$REST
   "${draft_args[@]}")
 
 if [[ -n ${DRY_RUN:-} ]]; then printf '%q ' "${cmd[@]}"; echo; exit 0; fi
+
+# The network with no route out: made once, and checked every start. A network of that name that is not
+# internal, or has another subnet, is refused and left alone.
+if [[ $EGRESS == off ]]; then
+  docker network inspect "$NET_NAME" >/dev/null 2>&1 \
+    || docker network create --internal --subnet "$NET_SUBNET" "$NET_NAME" >/dev/null
+  [[ $(docker network inspect -f '{{.Internal}} {{(index .IPAM.Config 0).Subnet}}' "$NET_NAME") \
+       == "true $NET_SUBNET" ]] \
+    || die "docker network $NET_NAME exists and is not internal on $NET_SUBNET: remove it, or set NET_NAME"
+fi
 mkdir -p "$jit/home"
 
 # 4. Replace our own container; never one this recipe did not start.
@@ -97,7 +117,7 @@ if docker container inspect "$NAME" >/dev/null 2>&1; then
 fi
 
 "${cmd[@]}" >/dev/null
-say "started $NAME on $BIND:$PORT; waiting for it to load (follow: docker logs -f $NAME)"
+say "started $NAME on ${URL#http://}; waiting for it to load (follow: docker logs -f $NAME)"
 
 # 5. Wait until it answers, and stop at the first crash instead of letting it restart in a loop.
 for _ in $(seq 1 360); do
