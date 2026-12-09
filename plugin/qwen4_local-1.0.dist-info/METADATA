@@ -1,0 +1,5 @@
+Metadata-Version: 2.1
+Name: qwen4-local
+Version: 1.0
+Summary: Qwen4 tokenizer and processor registered as local code (no --trust-remote-code)
+License: Apache-2.0

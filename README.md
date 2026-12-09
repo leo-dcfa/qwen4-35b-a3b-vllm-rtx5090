@@ -78,7 +78,7 @@ Every setting is in [`recipe.env`](recipe.env) with what it does. The ones you a
 
 | Flag | Why |
 |---|---|
-| `--trust-remote-code` | the checkpoint's tokenizer and processor are four Python files in the model folder, and vLLM refuses to load without this. `SHA256SUMS` pins each of them and the folder is mounted read-only. The code still runs, as your user, inside the container |
+| no `--trust-remote-code` | the checkpoint's tokenizer and processor are Python files, and that flag would run any Python found in the model folder. `plugin/qwen4_local` holds copies of the three files the server needs (`start.sh` refuses to start if they differ from the checkpoint's); vLLM loads them as a plugin from a read-only mount, so no code from the model folder runs |
 | `--quantization-config '{"moe":"mxfp4"}'` | see "Fitting 32 GB" |
 | `--max-model-len`, `--max-num-seqs`, `--gpu-memory-utilization` | `CONTEXT`, `MAX_SEQS`, `GPU_UTIL` |
 | `--kv-cache-dtype nvfp4` | Qwen trained the model with a quantized KV cache in this format, about 3.6x smaller than bf16 |

@@ -55,9 +55,15 @@ if [[ -z ${DRY_RUN:-} ]]; then   # checks skipped by a dry run
   fi
 fi
 
-# Flags that depend on a setting. Two flags are fixed, in the docker command below:
-#   --trust-remote-code     the checkpoint's tokenizer and processor are Python files in MODEL_DIR; vLLM refuses to
-#                           load them without it. SHA256SUMS pins all four, and the folder is mounted read-only.
+# No --trust-remote-code: the checkpoint's tokenizer and processor are Python files, and that flag would run
+# whatever Python sits in MODEL_DIR. plugin/qwen4_local holds copies of the three files the server needs; vLLM
+# loads them as a plugin (PYTHONPATH=/plugin, mounted read-only) and transformers then never runs code from the
+# model folder. The copies must be the checkpoint's own files, or tokens would differ from what the model saw.
+for f in tokenization_qwen4.py processing_qwen4.py encoding_qwen4.py; do
+  cmp -s "plugin/qwen4_local/$f" "$MODEL_DIR/$f" \
+    || die "plugin/qwen4_local/$f differs from $MODEL_DIR/$f: review the checkpoint's change before copying it in"
+done
+# Flags that depend on a setting. One flag is fixed, in the docker command below:
 #   --quantization-config   re-quantize the routed experts from block FP8 to MXFP4 while loading: 37 GiB of
 #                           weights become 23 GiB, which is what makes the model fit this card.
 kv_args=(--kv-cache-dtype "$KV_DTYPE")
@@ -79,6 +85,8 @@ cmd=(docker run -d --pull never --name "$NAME" --label "$LABEL" --restart "$REST
   --shm-size "$SHM_SIZE"
   "${net_args[@]}"
   -v "$MODEL_DIR:/model:ro"
+  -v "$PWD/plugin:/plugin:ro" -e PYTHONPATH=/plugin
+  -e TIKTOKEN_CACHE_DIR=   # empty: tiktoken reads the vocabulary from /model every start, never from a cache in /tmp
   -v "$jit:/cache"
   -e HOME=/cache/home -e USER=vllm
   -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1
@@ -87,7 +95,7 @@ cmd=(docker run -d --pull never --name "$NAME" --label "$LABEL" --restart "$REST
   "${key_args[@]}"
   "$IMAGE"
   /model --served-model-name "$SERVED_NAME" --host 0.0.0.0 --port 8000
-  --trust-remote-code --quantization-config '{"moe":"mxfp4"}'
+  --quantization-config '{"moe":"mxfp4"}'
   --max-model-len "$CONTEXT" --max-num-seqs "$MAX_SEQS" --gpu-memory-utilization "$GPU_UTIL"
   "${kv_args[@]}" --enable-prefix-caching
   --reasoning-parser qwen4 --enable-auto-tool-choice --tool-call-parser qwen4
